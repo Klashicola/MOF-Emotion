@@ -1,5 +1,5 @@
 <p align="center">
-<img src="MOF-Emotion/logo.png" alt="MOF-Emotion Logo" width="280" />
+<img src="logo.png" alt="MOF-Emotion Logo" width="280" />
 </p>
 
 # MOF-Emotion
