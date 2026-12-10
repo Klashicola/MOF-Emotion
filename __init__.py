@@ -127,49 +127,79 @@ def snap_uvs_to_texel_grid(mesh, uv_layer, tex_size):
     mesh.update()
 
 
+def material_has_normal_map(mat):
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return False
+    for n in mat.node_tree.nodes:
+        if n.type in ("NORMAL_MAP", "BUMP"):
+            return True
+        if n.type == "BSDF_PRINCIPLED" and "Normal" in n.inputs and n.inputs["Normal"].is_linked:
+            return True
+    return False
+
+
 def extract_material_alpha_and_refl(mat, glass_opacity=0.35):
-    """Estimate scalar opacity (0..1) and reflectivity (0..1) from a material."""
+    """Estimate scalar opacity (0..1) and reflectivity (0..1) from a material (including Mix Shaders)."""
     opacity = 1.0
     refl = 0.0
-    if not mat:
+    if not mat or not mat.use_nodes or not mat.node_tree:
         return opacity, refl
 
-    if not mat.use_nodes or not mat.node_tree:
-        return opacity, refl
+    nodes = mat.node_tree.nodes
+    bsdfs = [n for n in nodes if n.type == "BSDF_PRINCIPLED"]
+    has_mix = any(n.type == "MIX_SHADER" for n in nodes)
+    has_transp_node = any(n.type in ("BSDF_TRANSPARENT", "BSDF_GLASS", "BSDF_REFRACTION") for n in nodes)
+    has_gloss = any(n.type == "BSDF_GLOSSY" for n in nodes)
 
-    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-    if bsdf:
-        alpha_val = bsdf.inputs["Alpha"].default_value if "Alpha" in bsdf.inputs else 1.0
-        trans_val = 0.0
-        if "Transmission Weight" in bsdf.inputs:
-            trans_val = bsdf.inputs["Transmission Weight"].default_value
-        elif "Transmission" in bsdf.inputs:
-            trans_val = bsdf.inputs["Transmission"].default_value
+    if bsdfs:
+        opacities = []
+        refls = []
+        for bsdf in bsdfs:
+            alpha_val = bsdf.inputs["Alpha"].default_value if "Alpha" in bsdf.inputs else 1.0
+            trans_val = 0.0
+            if "Transmission Weight" in bsdf.inputs:
+                trans_val = bsdf.inputs["Transmission Weight"].default_value
+            elif "Transmission" in bsdf.inputs:
+                trans_val = bsdf.inputs["Transmission"].default_value
 
-        has_transp_node = any(n.type in ("BSDF_TRANSPARENT", "BSDF_GLASS", "BSDF_REFRACTION") for n in mat.node_tree.nodes)
-        if has_transp_node and alpha_val > 0.95 and trans_val < 0.05:
-            alpha_val = glass_opacity
-        if trans_val > 0.05:
-            opacity = max(0.05, min(1.0, alpha_val * (1.0 - (1.0 - glass_opacity) * trans_val)))
-        else:
-            opacity = max(0.05, min(1.0, alpha_val))
+            if has_transp_node and alpha_val > 0.95 and trans_val < 0.05:
+                alpha_val = glass_opacity
+            if trans_val > 0.05:
+                opacities.append(max(0.05, min(1.0, alpha_val * (1.0 - (1.0 - glass_opacity) * trans_val))))
+            else:
+                opacities.append(max(0.05, min(1.0, alpha_val)))
 
-        metallic = bsdf.inputs["Metallic"].default_value if "Metallic" in bsdf.inputs else 0.0
-        roughness = bsdf.inputs["Roughness"].default_value if "Roughness" in bsdf.inputs else 0.5
-        coat = bsdf.inputs["Coat Weight"].default_value if "Coat Weight" in bsdf.inputs else 0.0
-        spec = bsdf.inputs["Specular IOR Level"].default_value if "Specular IOR Level" in bsdf.inputs else 0.5
+            metallic = bsdf.inputs["Metallic"].default_value if "Metallic" in bsdf.inputs else 0.0
+            roughness = bsdf.inputs["Roughness"].default_value if "Roughness" in bsdf.inputs else 0.5
+            coat = bsdf.inputs["Coat Weight"].default_value if "Coat Weight" in bsdf.inputs else 0.0
+            spec = bsdf.inputs["Specular IOR Level"].default_value if "Specular IOR Level" in bsdf.inputs else 0.5
 
-        gloss = max(0.0, 1.0 - roughness)
-        refl = max(metallic * gloss, trans_val * gloss, coat * 0.85, (gloss ** 2) * spec * 0.8)
-        refl = max(0.0, min(1.0, refl))
+            gloss = max(0.0, 1.0 - roughness)
+            # Only treat non-metallic surfaces as reflective when noticeably glossy (roughness < 0.35),
+            # so default Principled BSDF (roughness=0.5, spec=0.5) stays matte.
+            gloss_refl = (((0.35 - roughness) / 0.35) ** 1.5) * spec * 0.7 if roughness < 0.35 else 0.0
+            r_val = max(metallic * gloss, trans_val * gloss, coat * 0.85, gloss_refl)
+            refls.append(max(0.0, min(1.0, r_val)))
+
+        opacity = min(opacities)
+        refl = max(refls)
+        if has_mix and has_gloss:
+            refl = max(refl, 0.65)
     else:
-        has_glass = any(n.type in ("BSDF_GLASS", "BSDF_TRANSPARENT", "BSDF_REFRACTION") for n in mat.node_tree.nodes)
-        has_gloss = any(n.type == "BSDF_GLOSSY" for n in mat.node_tree.nodes)
-        if has_glass:
+        if has_transp_node:
             opacity = glass_opacity
-            refl = 0.75
+            refl = 0.75 if has_gloss or any(n.type == "BSDF_GLASS" for n in nodes) else 0.2
         elif has_gloss:
             refl = 0.85
+
+    # Respect Mix Shader factor if mixing with Transparent BSDF
+    if has_mix and has_transp_node:
+        for mix in nodes:
+            if mix.type == "MIX_SHADER":
+                fac_in = mix.inputs.get("Fac")
+                if fac_in and not fac_in.is_linked:
+                    # Blend between opaque and transparent
+                    opacity = min(opacity, max(0.05, min(1.0, 1.0 - fac_in.default_value * (1.0 - glass_opacity))))
 
     return opacity, refl
 
@@ -298,6 +328,16 @@ class MOFEmotionProperties(PropertyGroup):
         max=1.0,
         subtype="FACTOR",
         description="Default opacity for transparent/transmissive materials like visors and glass",
+    )
+    preserve_normals: BoolProperty(
+        name="Preserve Normal Maps",
+        default=True,
+        description="Bake existing Normal/Bump maps into a tangent-space normal map on the final material",
+    )
+    recalc_normals: BoolProperty(
+        name="Recalculate Outside Normals",
+        default=False,
+        description="Recalculate mesh face normals outside before unwrapping and baking",
     )
     ps2_reflection_strength: FloatProperty(
         name="Reflection Strength",
@@ -889,6 +929,10 @@ class OBJECT_OT_mof_emotion_bake(Operator):
                         used_mof = True
 
                 if used_mof and len(objs) > 1:
+                    for o in objs:
+                        uv_l = o.data.uv_layers.get(uv_name)
+                        if uv_l is not None:
+                            o.data.uv_layers.active = uv_l
                     bpy.ops.object.select_all(action="DESELECT")
                     for o in objs:
                         o.select_set(True)
@@ -910,7 +954,7 @@ class OBJECT_OT_mof_emotion_bake(Operator):
 
         return used_mof
 
-    def _build_final_material(self, mat_name, tex_image, refl_image, uv_name, props, has_alpha, has_refl):
+    def _build_final_material(self, mat_name, tex_image, refl_image, norm_image, uv_name, props, has_alpha, has_refl):
         final_mat = bpy.data.materials.get(mat_name) or bpy.data.materials.new(name=mat_name)
         final_mat.use_nodes = True
         f_nodes = final_mat.node_tree.nodes
@@ -994,6 +1038,16 @@ class OBJECT_OT_mof_emotion_bake(Operator):
             f_links.new(color_output, f_bsdf.inputs["Base Color"])
             if has_alpha and props.preserve_alpha and "Alpha" in f_bsdf.inputs:
                 f_links.new(f_tex.outputs["Alpha"], f_bsdf.inputs["Alpha"])
+            if norm_image is not None and props.preserve_normals and "Normal" in f_bsdf.inputs:
+                n_tex = f_nodes.new("ShaderNodeTexImage")
+                n_tex.image = norm_image
+                n_tex.interpolation = props.filter_mode
+                if hasattr(n_tex.image, "colorspace_settings"):
+                    n_tex.image.colorspace_settings.name = "Non-Color"
+                n_map = f_nodes.new("ShaderNodeNormalMap")
+                f_links.new(f_uv.outputs["UV"], n_tex.inputs["Vector"])
+                f_links.new(n_tex.outputs["Color"], n_map.inputs["Color"])
+                f_links.new(n_map.outputs["Normal"], f_bsdf.inputs["Normal"])
             f_links.new(f_bsdf.outputs["BSDF"], f_out.inputs["Surface"])
 
         if hasattr(final_mat, "blend_method") and has_alpha and props.preserve_alpha:
@@ -1001,9 +1055,220 @@ class OBJECT_OT_mof_emotion_bake(Operator):
 
         return final_mat
 
-    def _bake_scalar_pass(self, context, scene, objs, target_img, value_fn):
-        """Bake a per-material scalar (0..1) via 1-sample EMIT into target_img."""
+    def _make_solid_emit_mat(self, name, color_rgba, target_img):
+        bm = bpy.data.materials.new(name=name)
+        bm.use_nodes = True
+        nodes = bm.node_tree.nodes
+        links = bm.node_tree.links
+        nodes.clear()
+        out_n = nodes.new("ShaderNodeOutputMaterial")
+        emit_n = nodes.new("ShaderNodeEmission")
+        emit_n.inputs["Color"].default_value = color_rgba
+        img_n = nodes.new("ShaderNodeTexImage")
+        img_n.image = target_img
+        img_n.select = True
+        nodes.active = img_n
+        links.new(emit_n.outputs["Emission"], out_n.inputs["Surface"])
+        return bm
+
+    def _socket_to_color_output(self, nodes, links, sock):
+        """Return an RGBA socket representing the value of a node input socket."""
+        if sock is None:
+            return None
+        if sock.is_linked:
+            return sock.links[0].from_socket
+        rgb_n = nodes.new("ShaderNodeRGB")
+        val = sock.default_value
+        if hasattr(val, "__len__") and len(val) >= 3:
+            rgb_n.outputs[0].default_value = (val[0], val[1], val[2], val[3] if len(val) > 3 else 1.0)
+        else:
+            f = float(val)
+            rgb_n.outputs[0].default_value = (f, f, f, 1.0)
+        return rgb_n.outputs[0]
+
+    def _extract_shader_albedo_output(self, nodes, links, shader_sock, depth=0):
+        """Trace a Shader socket to an RGBA color output for lossless EMIT baking."""
+        if depth > 16 or shader_sock is None or not shader_sock.is_linked:
+            return None
+        src_node = shader_sock.links[0].from_node
+        nt = src_node.type
+
+        if nt == "BSDF_TRANSPARENT":
+            return None
+
+        if nt == "BSDF_PRINCIPLED":
+            base_out = self._socket_to_color_output(nodes, links, src_node.inputs.get("Base Color"))
+            emit_str_in = src_node.inputs.get("Emission Strength")
+            emit_col_in = src_node.inputs.get("Emission Color") or src_node.inputs.get("Emission")
+            has_emit = emit_col_in is not None and emit_str_in is not None and (
+                emit_str_in.is_linked or emit_str_in.default_value > 0.001
+            )
+            if has_emit:
+                emit_out = self._socket_to_color_output(nodes, links, emit_col_in)
+                if emit_out is not None and base_out is not None:
+                    add_mix = nodes.new("ShaderNodeMix")
+                    add_mix.data_type = "RGBA"
+                    add_mix.blend_type = "ADD"
+                    add_mix.clamp_factor = True
+                    if emit_str_in.is_linked:
+                        links.new(emit_str_in.links[0].from_socket, add_mix.inputs["Factor"])
+                    else:
+                        add_mix.inputs["Factor"].default_value = min(1.0, max(0.0, emit_str_in.default_value))
+                    links.new(base_out, add_mix.inputs[6])
+                    links.new(emit_out, add_mix.inputs[7])
+                    return add_mix.outputs[2]
+            return base_out
+
+        if nt in ("BSDF_DIFFUSE", "BSDF_GLOSSY", "BSDF_GLASS", "BSDF_TRANSLUCENT", "BSDF_REFRACTION", "EMISSION"):
+            return self._socket_to_color_output(nodes, links, src_node.inputs.get("Color"))
+
+        if nt == "MIX_SHADER":
+            c1 = self._extract_shader_albedo_output(nodes, links, src_node.inputs[1], depth + 1)
+            c2 = self._extract_shader_albedo_output(nodes, links, src_node.inputs[2], depth + 1)
+            if c1 is None and c2 is None:
+                return None
+            if c1 is None:
+                return c2
+            if c2 is None:
+                return c1
+            mix = nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.clamp_factor = True
+            fac_in = src_node.inputs.get("Fac")
+            if fac_in is not None:
+                if fac_in.is_linked:
+                    links.new(fac_in.links[0].from_socket, mix.inputs["Factor"])
+                else:
+                    mix.inputs["Factor"].default_value = fac_in.default_value
+            links.new(c1, mix.inputs[6])
+            links.new(c2, mix.inputs[7])
+            return mix.outputs[2]
+
+        if nt == "ADD_SHADER":
+            c1 = self._extract_shader_albedo_output(nodes, links, src_node.inputs[0], depth + 1)
+            c2 = self._extract_shader_albedo_output(nodes, links, src_node.inputs[1], depth + 1)
+            if c1 is None:
+                return c2
+            if c2 is None:
+                return c1
+            mix = nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "ADD"
+            mix.inputs["Factor"].default_value = 1.0
+            links.new(c1, mix.inputs[6])
+            links.new(c2, mix.inputs[7])
+            return mix.outputs[2]
+
+        return None
+
+    def _extract_shader_alpha_output(self, nodes, links, shader_sock, glass_opacity, depth=0):
+        """Trace a Shader socket to a scalar opacity (0..1) socket for textured alpha baking."""
+        if depth > 16 or shader_sock is None or not shader_sock.is_linked:
+            return None
+        src_node = shader_sock.links[0].from_node
+        nt = src_node.type
+
+        if nt == "BSDF_TRANSPARENT":
+            val_n = nodes.new("ShaderNodeValue")
+            val_n.outputs[0].default_value = 0.0
+            return val_n.outputs[0]
+
+        if nt in ("BSDF_GLASS", "BSDF_REFRACTION"):
+            val_n = nodes.new("ShaderNodeValue")
+            val_n.outputs[0].default_value = glass_opacity
+            return val_n.outputs[0]
+
+        if nt == "BSDF_PRINCIPLED":
+            alpha_in = src_node.inputs.get("Alpha")
+            if alpha_in is not None and alpha_in.is_linked:
+                return alpha_in.links[0].from_socket
+            return None
+
+        if nt == "MIX_SHADER":
+            a1 = self._extract_shader_alpha_output(nodes, links, src_node.inputs[1], glass_opacity, depth + 1)
+            a2 = self._extract_shader_alpha_output(nodes, links, src_node.inputs[2], glass_opacity, depth + 1)
+            if a1 is None and a2 is None:
+                return None
+            if a1 is None:
+                a1_n = nodes.new("ShaderNodeValue")
+                a1_n.outputs[0].default_value = 1.0
+                a1 = a1_n.outputs[0]
+            if a2 is None:
+                a2_n = nodes.new("ShaderNodeValue")
+                a2_n.outputs[0].default_value = 1.0
+                a2 = a2_n.outputs[0]
+            mix = nodes.new("ShaderNodeMix")
+            mix.data_type = "FLOAT"
+            mix.clamp_factor = True
+            fac_in = src_node.inputs.get("Fac")
+            if fac_in is not None:
+                if fac_in.is_linked:
+                    links.new(fac_in.links[0].from_socket, mix.inputs["Factor"])
+                else:
+                    mix.inputs["Factor"].default_value = fac_in.default_value
+            links.new(a1, mix.inputs[2])
+            links.new(a2, mix.inputs[3])
+            return mix.outputs[0]
+
+        return None
+
+    def _make_albedo_bake_material(self, mat, target_img):
+        """Create a temporary copy of mat wired to bake true surface color via EMIT (or DIFFUSE fallback)."""
+        if mat is None:
+            return self._make_solid_emit_mat("__MOF_Empty_Bake__", (0.8, 0.8, 0.8, 1.0), target_img), "EMIT"
+
+        bm = mat.copy()
+        bm.name = f"__MOF_Albedo_{mat.name[:32]}"
+        if not bm.use_nodes or not bm.node_tree:
+            col = tuple(bm.diffuse_color)
+            bpy.data.materials.remove(bm)
+            return self._make_solid_emit_mat("__MOF_Simple_Bake__", col, target_img), "EMIT"
+
+        nodes = bm.node_tree.nodes
+        links = bm.node_tree.links
+        out_node = next((n for n in nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+        if out_node is None:
+            out_node = next((n for n in nodes if n.type == "OUTPUT_MATERIAL"), None)
+
+        color_out = None
+        if out_node is not None and "Surface" in out_node.inputs:
+            color_out = self._extract_shader_albedo_output(nodes, links, out_node.inputs["Surface"])
+
+        if color_out is not None:
+            emit_n = nodes.new("ShaderNodeEmission")
+            links.new(color_out, emit_n.inputs["Color"])
+            links.new(emit_n.outputs["Emission"], out_node.inputs["Surface"])
+            bake_mode = "EMIT"
+        else:
+            # Fallback for custom shader node groups: zero Metallic so DIFFUSE color still bakes
+            for n in nodes:
+                if n.type == "BSDF_PRINCIPLED" and "Metallic" in n.inputs:
+                    if not n.inputs["Metallic"].is_linked:
+                        n.inputs["Metallic"].default_value = 0.0
+            bake_mode = "DIFFUSE"
+
+        for n in nodes:
+            n.select = False
+        img_n = nodes.new("ShaderNodeTexImage")
+        img_n.image = target_img
+        img_n.select = True
+        nodes.active = img_n
+        return bm, bake_mode
+
+    def _restore_obj_materials(self, saved_obj_slots):
+        for o, slot_specs in saved_obj_slots.items():
+            o.data.materials.clear()
+            for _ in slot_specs:
+                o.data.materials.append(None)
+            for idx, (link_type, mat) in enumerate(slot_specs):
+                slot = o.material_slots[idx]
+                slot.link = link_type
+                slot.material = mat
+
+    def _bake_scalar_pass(self, context, scene, objs, target_img, value_fn, glass_opacity=0.35, use_textured_alpha=False):
+        """Bake a per-material scalar (0..1) or textured alpha via 1-sample EMIT into target_img."""
         temp_mats = []
+        mat_cache = {}
         for idx, o in enumerate(objs):
             mesh = o.data
             bpy.ops.object.select_all(action="DESELECT")
@@ -1013,40 +1278,35 @@ class OBJECT_OT_mof_emotion_bake(Operator):
 
             orig_slots = [slot.material for slot in o.material_slots]
             if not orig_slots:
-                val = 1.0
-                bm = bpy.data.materials.new(name="__Scalar_Bake__")
-                bm.use_nodes = True
-                nodes = bm.node_tree.nodes
-                links = bm.node_tree.links
-                nodes.clear()
-                out_n = nodes.new("ShaderNodeOutputMaterial")
-                emit_n = nodes.new("ShaderNodeEmission")
-                emit_n.inputs["Color"].default_value = (val, val, val, 1.0)
-                img_n = nodes.new("ShaderNodeTexImage")
-                img_n.image = target_img
-                img_n.select = True
-                nodes.active = img_n
-                links.new(emit_n.outputs["Emission"], out_n.inputs["Surface"])
+                bm = self._make_solid_emit_mat("__Scalar_Bake__", (1.0, 1.0, 1.0, 1.0), target_img)
                 mesh.materials.append(bm)
                 temp_mats.append(bm)
             else:
-                mat_cache = {}
                 for slot_i, mat in enumerate(orig_slots):
                     if mat not in mat_cache:
-                        val = value_fn(mat)
-                        bm = bpy.data.materials.new(name="__Scalar_Bake__")
-                        bm.use_nodes = True
-                        nodes = bm.node_tree.nodes
-                        links = bm.node_tree.links
-                        nodes.clear()
-                        out_n = nodes.new("ShaderNodeOutputMaterial")
-                        emit_n = nodes.new("ShaderNodeEmission")
-                        emit_n.inputs["Color"].default_value = (val, val, val, 1.0)
-                        img_n = nodes.new("ShaderNodeTexImage")
-                        img_n.image = target_img
-                        img_n.select = True
-                        nodes.active = img_n
-                        links.new(emit_n.outputs["Emission"], out_n.inputs["Surface"])
+                        bm = None
+                        if use_textured_alpha and mat is not None and mat.use_nodes and mat.node_tree:
+                            copy_m = mat.copy()
+                            nodes = copy_m.node_tree.nodes
+                            links = copy_m.node_tree.links
+                            out_n = next((n for n in nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None) or next((n for n in nodes if n.type == "OUTPUT_MATERIAL"), None)
+                            alpha_out = self._extract_shader_alpha_output(nodes, links, out_n.inputs.get("Surface") if out_n else None, glass_opacity)
+                            if alpha_out is not None and out_n is not None:
+                                emit_n = nodes.new("ShaderNodeEmission")
+                                links.new(alpha_out, emit_n.inputs["Color"])
+                                links.new(emit_n.outputs["Emission"], out_n.inputs["Surface"])
+                                for n in nodes:
+                                    n.select = False
+                                img_n = nodes.new("ShaderNodeTexImage")
+                                img_n.image = target_img
+                                img_n.select = True
+                                nodes.active = img_n
+                                bm = copy_m
+                            else:
+                                bpy.data.materials.remove(copy_m)
+                        if bm is None:
+                            val = value_fn(mat)
+                            bm = self._make_solid_emit_mat("__Scalar_Bake__", (val, val, val, 1.0), target_img)
                         mat_cache[mat] = bm
                         temp_mats.append(bm)
                     o.material_slots[slot_i].material = mat_cache[mat]
@@ -1058,18 +1318,63 @@ class OBJECT_OT_mof_emotion_bake(Operator):
     def _bake_group(self, context, props, objs):
         scene = context.scene
         size = int(props.texture_size)
+        objs = [o for o in objs if o.type == "MESH" and len(o.data.polygons) > 0]
+        if not objs:
+            self.report({"ERROR"}, "Selected mesh(es) have no faces to bake")
+            return False, False
+
+        # Ensure single-user mesh datablocks when multiple objects share the same mesh data
+        # so per-object material/UV changes never clobber sibling objects mid-bake.
+        seen_data = set()
+        for o in objs:
+            if o.data in seen_data:
+                o.data = o.data.copy()
+            seen_data.add(o.data)
+
+        saved_visibility = {o: (o.hide_viewport, o.hide_render, o.hide_get()) for o in objs}
+        for o in objs:
+            o.hide_viewport = False
+            o.hide_render = False
+            o.hide_set(False)
+
+        # Capture original active_render UV names BEFORE unwrapping so source textures
+        # sample the original UVs instead of the newly generated Baked_UV!
+        orig_uv_names = {}
+        for o in objs:
+            uvs = o.data.uv_layers
+            orig_uv = next((u for u in uvs if u.active_render), None) or uvs.active
+            orig_uv_names[o] = orig_uv.name if orig_uv is not None else None
+
+        if props.recalc_normals:
+            bpy.ops.object.select_all(action="DESELECT")
+            for o in objs:
+                o.select_set(True)
+            context.view_layer.objects.active = objs[0]
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.mesh.normals_make_consistent(inside=False)
+            bpy.ops.object.mode_set(mode="OBJECT")
+
         uv_name = objs[0].data.uv_layers.active.name if (props.overwrite_uv and objs[0].data.uv_layers.active) else "Baked_UV"
 
         used_mof = self._unwrap_group(context, props, objs, uv_name)
 
+        baked_uv_names = {}
         for o in objs:
             mesh = o.data
             uv_layer = mesh.uv_layers.get(uv_name) or mesh.uv_layers.active
             if uv_layer is None:
                 self.report({"ERROR"}, f"No UV layer found on '{o.name}' after unwrapping")
                 return False, used_mof
+            baked_uv_names[o] = uv_layer.name
+            # Set Baked_UV as active (bake target), while keeping orig_uv as active_render (source texture sampling)
             mesh.uv_layers.active = uv_layer
-            uv_layer.active_render = True
+            orig_name = orig_uv_names.get(o)
+            if orig_name and orig_name != uv_layer.name and orig_name in mesh.uv_layers:
+                mesh.uv_layers[orig_name].active_render = True
+                uv_layer.active_render = False
+            else:
+                uv_layer.active_render = True
             if props.snap_uvs:
                 snap_uvs_to_texel_grid(mesh, uv_layer, size)
             if props.ps1_flat_shading and len(mesh.polygons) > 0:
@@ -1089,37 +1394,60 @@ class OBJECT_OT_mof_emotion_bake(Operator):
             alpha=props.preserve_alpha,
         )
 
-        # Detect if any material has transparency or reflectivity before baking
-        saved_obj_mats = {o: [slot.material for slot in o.material_slots] for o in objs}
+        # Detect if any material has transparency, reflectivity, or normals before baking
+        saved_obj_slots = {o: [(slot.link, slot.material) for slot in o.material_slots] for o in objs}
         any_alpha = False
         any_refl = False
-        for mats in saved_obj_mats.values():
-            for m in mats:
+        any_norm = False
+        for slot_specs in saved_obj_slots.values():
+            for _, m in slot_specs:
                 op, rf = extract_material_alpha_and_refl(m, props.ps2_glass_opacity)
                 if op < 0.99:
                     any_alpha = True
                 if rf > 0.05:
                     any_refl = True
+                if material_has_normal_map(m):
+                    any_norm = True
 
+        bake_cfg = scene.render.bake
         saved_engine = scene.render.engine
         saved_samples = scene.cycles.samples if hasattr(scene, "cycles") else 1
-        saved_margin = scene.render.bake.margin
-        saved_use_clear = scene.render.bake.use_clear
-        saved_pass_direct = scene.render.bake.use_pass_direct
-        saved_pass_indirect = scene.render.bake.use_pass_indirect
-        saved_pass_color = scene.render.bake.use_pass_color
+        saved_margin = bake_cfg.margin
+        saved_use_clear = bake_cfg.use_clear
+        saved_pass_direct = bake_cfg.use_pass_direct
+        saved_pass_indirect = bake_cfg.use_pass_indirect
+        saved_pass_color = bake_cfg.use_pass_color
+        saved_pass_diffuse = bake_cfg.use_pass_diffuse
+        saved_sel_to_active = bake_cfg.use_selected_to_active
+        saved_target = bake_cfg.target
+        saved_use_cage = bake_cfg.use_cage
+        saved_use_multires = bake_cfg.use_multires
+        saved_use_lores = bake_cfg.use_lores_mesh
+        saved_split_mats = bake_cfg.use_split_materials
+        saved_normal_space = bake_cfg.normal_space
+        saved_normal_r = bake_cfg.normal_r
+        saved_normal_g = bake_cfg.normal_g
+        saved_normal_b = bake_cfg.normal_b
 
-        temp_img_nodes = []
         bake_mats = []
         alpha_img = None
         refl_img = None
+        norm_img = None
 
         try:
             scene.render.engine = "CYCLES"
             scene.cycles.samples = 1
-            scene.render.bake.margin = props.bake_margin
+            bake_cfg.margin = props.bake_margin
+            bake_cfg.use_selected_to_active = False
+            bake_cfg.target = "IMAGE_TEXTURES"
+            bake_cfg.use_cage = False
+            bake_cfg.use_multires = False
+            bake_cfg.use_lores_mesh = False
+            bake_cfg.use_split_materials = False
+            bake_cfg.use_pass_diffuse = True
 
-            # Pass 1: Bake Albedo / Color
+            # Pass 1: Bake Albedo / Color (using duplicated temp materials so originals stay untouched)
+            albedo_cache = {}
             for idx, o in enumerate(objs):
                 mesh = o.data
                 has_mats = any(slot.material is not None for slot in o.material_slots)
@@ -1132,36 +1460,37 @@ class OBJECT_OT_mof_emotion_bake(Operator):
                 bpy.ops.object.select_all(action="DESELECT")
                 o.select_set(True)
                 context.view_layer.objects.active = o
-                scene.render.bake.use_clear = (idx == 0)
+                bake_cfg.use_clear = (idx == 0)
 
                 if use_materials:
-                    seen_mats = set()
-                    for slot in o.material_slots:
-                        mat = slot.material
-                        if mat is None or mat in seen_mats:
-                            continue
-                        seen_mats.add(mat)
+                    slot_specs = saved_obj_slots[o]
+                    if not slot_specs:
+                        bm = self._make_solid_emit_mat("__MOF_Empty_Bake__", (0.8, 0.8, 0.8, 1.0), tex_image)
+                        mesh.materials.append(bm)
+                        bake_mats.append(bm)
+                        bpy.ops.object.bake(type="EMIT")
+                    else:
+                        uses_diffuse_fallback = False
+                        for slot_i, (_, mat) in enumerate(slot_specs):
+                            if mat not in albedo_cache:
+                                bm, bmode = self._make_albedo_bake_material(mat, tex_image)
+                                albedo_cache[mat] = (bm, bmode)
+                                bake_mats.append(bm)
+                            bm, bmode = albedo_cache[mat]
+                            if bmode == "DIFFUSE":
+                                uses_diffuse_fallback = True
+                            o.material_slots[slot_i].material = bm
 
-                        if not mat.use_nodes:
-                            mat.use_nodes = True
-                            bsdf = mat.node_tree.nodes.get("Principled BSDF")
-                            if bsdf:
-                                bsdf.inputs["Base Color"].default_value = mat.diffuse_color
-
-                        nodes = mat.node_tree.nodes
-                        for n in nodes:
-                            n.select = False
-                        img_node = nodes.new("ShaderNodeTexImage")
-                        img_node.image = tex_image
-                        img_node.select = True
-                        nodes.active = img_node
-                        temp_img_nodes.append((nodes, img_node))
-
-                    scene.render.bake.use_pass_direct = False
-                    scene.render.bake.use_pass_indirect = False
-                    scene.render.bake.use_pass_color = True
-                    bpy.ops.object.bake(type="DIFFUSE")
+                        if uses_diffuse_fallback:
+                            bake_cfg.use_pass_direct = False
+                            bake_cfg.use_pass_indirect = False
+                            bake_cfg.use_pass_color = True
+                            bpy.ops.object.bake(type="DIFFUSE")
+                        else:
+                            bpy.ops.object.bake(type="EMIT")
                 else:
+                    if not mesh.color_attributes:
+                        raise RuntimeError(f"'{o.name}' has no Color Attributes to bake")
                     color_attr = mesh.color_attributes.active_color or mesh.color_attributes[0]
                     bake_mat = bpy.data.materials.new(name="__VCol_Bake_Temp__")
                     bake_mat.use_nodes = True
@@ -1194,19 +1523,8 @@ class OBJECT_OT_mof_emotion_bake(Operator):
 
                     bpy.ops.object.bake(type="EMIT")
 
-            # Clean temp image nodes before scalar passes
-            for nodes, node in temp_img_nodes:
-                try:
-                    nodes.remove(node)
-                except Exception:
-                    pass
-            temp_img_nodes.clear()
-
-            # Restore original materials before scalar passes
-            for o, mats in saved_obj_mats.items():
-                o.data.materials.clear()
-                for m in mats:
-                    o.data.materials.append(m)
+            # Restore original materials before scalar / normal passes
+            self._restore_obj_materials(saved_obj_slots)
 
             # Pass 2: Bake Alpha into tex_image.alpha if needed
             if props.preserve_alpha and any_alpha:
@@ -1215,6 +1533,8 @@ class OBJECT_OT_mof_emotion_bake(Operator):
                     self._bake_scalar_pass(
                         context, scene, objs, alpha_img,
                         lambda m: extract_material_alpha_and_refl(m, props.ps2_glass_opacity)[0],
+                        glass_opacity=props.ps2_glass_opacity,
+                        use_textured_alpha=True,
                     )
                 )
                 # Copy baked opacity into tex_image alpha channel
@@ -1226,10 +1546,7 @@ class OBJECT_OT_mof_emotion_bake(Operator):
                 bpy.data.images.remove(alpha_img)
                 alpha_img = None
 
-                for o, mats in saved_obj_mats.items():
-                    o.data.materials.clear()
-                    for m in mats:
-                        o.data.materials.append(m)
+                self._restore_obj_materials(saved_obj_slots)
 
             # Pass 3: Bake PS2 Env-Map Reflectivity Mask if needed
             if props.ps2_env_reflection and any_refl:
@@ -1244,20 +1561,58 @@ class OBJECT_OT_mof_emotion_bake(Operator):
                         lambda m: extract_material_alpha_and_refl(m, props.ps2_glass_opacity)[1],
                     )
                 )
+                self._restore_obj_materials(saved_obj_slots)
+
+            # Pass 4: Bake Tangent-Space Normal Map if materials use normals/bump
+            if props.preserve_normals and any_norm:
+                norm_name = f"{img_base}_Norm_{size}"
+                old_norm = bpy.data.images.get(norm_name)
+                if old_norm:
+                    bpy.data.images.remove(old_norm)
+                norm_img = bpy.data.images.new(name=norm_name, width=size, height=size, alpha=False)
+                if hasattr(norm_img, "colorspace_settings"):
+                    norm_img.colorspace_settings.name = "Non-Color"
+
+                bake_cfg.normal_space = "TANGENT"
+                bake_cfg.normal_r = "POS_X"
+                bake_cfg.normal_g = "POS_Y"
+                bake_cfg.normal_b = "POS_Z"
+
+                norm_cache = {}
+                for idx, o in enumerate(objs):
+                    bpy.ops.object.select_all(action="DESELECT")
+                    o.select_set(True)
+                    context.view_layer.objects.active = o
+                    bake_cfg.use_clear = (idx == 0)
+                    for slot_i, (_, mat) in enumerate(saved_obj_slots[o]):
+                        if mat not in norm_cache:
+                            if mat is None:
+                                nm = bpy.data.materials.new(name="__MOF_Norm_Flat__")
+                                nm.use_nodes = True
+                            else:
+                                nm = mat.copy()
+                                nm.name = f"__MOF_Norm_{mat.name[:32]}"
+                                if not nm.use_nodes:
+                                    nm.use_nodes = True
+                            nodes = nm.node_tree.nodes
+                            for n in nodes:
+                                n.select = False
+                            img_node = nodes.new("ShaderNodeTexImage")
+                            img_node.image = norm_img
+                            img_node.select = True
+                            nodes.active = img_node
+                            norm_cache[mat] = nm
+                            bake_mats.append(nm)
+                        o.material_slots[slot_i].material = norm_cache[mat]
+                    bpy.ops.object.bake(type="NORMAL")
+
+                self._restore_obj_materials(saved_obj_slots)
 
         except Exception as e:
             self.report({"ERROR"}, f"Bake failed: {e}")
-            for o, mats in saved_obj_mats.items():
-                o.data.materials.clear()
-                for m in mats:
-                    o.data.materials.append(m)
+            self._restore_obj_materials(saved_obj_slots)
             return False, used_mof
         finally:
-            for nodes, node in temp_img_nodes:
-                try:
-                    nodes.remove(node)
-                except Exception:
-                    pass
             for bm in bake_mats:
                 try:
                     bpy.data.materials.remove(bm)
@@ -1271,11 +1626,36 @@ class OBJECT_OT_mof_emotion_bake(Operator):
             scene.render.engine = saved_engine
             if hasattr(scene, "cycles"):
                 scene.cycles.samples = saved_samples
-            scene.render.bake.margin = saved_margin
-            scene.render.bake.use_clear = saved_use_clear
-            scene.render.bake.use_pass_direct = saved_pass_direct
-            scene.render.bake.use_pass_indirect = saved_pass_indirect
-            scene.render.bake.use_pass_color = saved_pass_color
+            bake_cfg.margin = saved_margin
+            bake_cfg.use_clear = saved_use_clear
+            bake_cfg.use_pass_direct = saved_pass_direct
+            bake_cfg.use_pass_indirect = saved_pass_indirect
+            bake_cfg.use_pass_color = saved_pass_color
+            bake_cfg.use_pass_diffuse = saved_pass_diffuse
+            bake_cfg.use_selected_to_active = saved_sel_to_active
+            bake_cfg.target = saved_target
+            bake_cfg.use_cage = saved_use_cage
+            bake_cfg.use_multires = saved_use_multires
+            bake_cfg.use_lores_mesh = saved_use_lores
+            bake_cfg.use_split_materials = saved_split_mats
+            bake_cfg.normal_space = saved_normal_space
+            bake_cfg.normal_r = saved_normal_r
+            bake_cfg.normal_g = saved_normal_g
+            bake_cfg.normal_b = saved_normal_b
+            for o, (hv, hr, hg) in saved_visibility.items():
+                try:
+                    o.hide_viewport = hv
+                    o.hide_render = hr
+                    o.hide_set(hg)
+                except Exception:
+                    pass
+
+        # Activate Baked_UV as active_render now that baking is complete
+        for o in objs:
+            b_uv = o.data.uv_layers.get(baked_uv_names[o])
+            if b_uv is not None:
+                o.data.uv_layers.active = b_uv
+                b_uv.active_render = True
 
         apply_ps2_quantization(tex_image, props.ps2_format, props.use_dithering)
 
@@ -1283,11 +1663,14 @@ class OBJECT_OT_mof_emotion_bake(Operator):
             tex_image.pack()
             if refl_img is not None:
                 refl_img.pack()
+            if norm_img is not None:
+                norm_img.pack()
 
         final_mat = self._build_final_material(
             f"{img_base}_Retro_Mat",
             tex_image,
             refl_img,
+            norm_img,
             uv_name,
             props,
             any_alpha,
@@ -1411,7 +1794,8 @@ class OBJECT_OT_mof_emotion_downscale(Operator):
                     if (new_w, new_h) != (w, h):
                         new_img.scale(new_w, new_h)
 
-                    if props.downscale_apply_ps2:
+                    is_non_color = hasattr(orig_img, "colorspace_settings") and orig_img.colorspace_settings.name == "Non-Color"
+                    if props.downscale_apply_ps2 and not is_non_color:
                         apply_ps2_quantization(new_img, props.ps2_format, props.use_dithering)
 
                     if props.pack_image:
@@ -1489,6 +1873,7 @@ class VIEW3D_PT_mof_emotion(Panel):
         box.prop(props, "ps2_env_reflection")
         if props.ps2_env_reflection:
             box.prop(props, "ps2_reflection_strength", slider=True)
+        box.prop(props, "preserve_normals")
 
         box2 = layout.box()
         box2.label(text="UV & Multi-Model Bake", icon="UV")
@@ -1498,6 +1883,7 @@ class VIEW3D_PT_mof_emotion(Panel):
         if props.unwrap_method != "MOF" or len(objs) > 1:
             box2.prop(props, "island_margin")
         box2.prop(props, "bake_margin")
+        box2.prop(props, "recalc_normals")
         box2.prop(props, "snap_uvs")
         box2.prop(props, "overwrite_uv")
         box2.prop(props, "pack_image")
